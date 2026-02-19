@@ -84,10 +84,17 @@ if __name__ == "__main__":
         assert args.prompts is not None, "If --dir is provided, --prompts must also be provided"
         process(args.dir, args.prompts)
     else:
-        for dir in os.listdir(args.dir_of_dirs):
-            temp_prompts = [" ".join(dir.split("_")[1:])]
-            logger.info(f'**About to start processing dir {args.dir_of_dirs}/{dir} with prompts {temp_prompts}**')
-            process(f"{args.dir_of_dirs}/{dir}", temp_prompts)
+        group_dirs = [
+            dir_name
+            for dir_name in os.listdir(args.dir_of_dirs)
+            if os.path.isdir(os.path.join(args.dir_of_dirs, dir_name))
+        ]
+        for dir_name in group_dirs:
+            temp_prompts = [" ".join(dir_name.split("_")[1:])]
+            logger.info(
+                f'**About to start processing dir {args.dir_of_dirs}/{dir_name} with prompts {temp_prompts}**'
+            )
+            process(f"{args.dir_of_dirs}/{dir_name}", temp_prompts)
 
     print(f'done!')
 

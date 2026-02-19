@@ -1,0 +1,449 @@
+"""Pi0.5 RICL model — flow-matching Pi0 with RICL multi-observation composition.
+
+Combines:
+- The RICL block-diagonal attention pattern from pi0_fast_ricl.py
+- The Pi0 flow-matching action generation from pi0.py
+- Pi0.5 adaRMSNorm conditioning on the action expert
+"""
+
+import logging
+
+import einops
+import flax.nnx as nnx
+import flax.nnx.bridge as nnx_bridge
+import jax
+import jax.numpy as jnp
+from typing_extensions import override
+
+from openpi.models import model as _model
+from openpi.models import pi0_config_ricl
+import openpi.models.gemma as _gemma
+import openpi.models.siglip as _siglip
+from openpi.shared import array_typing as at
+
+logger = logging.getLogger("openpi")
+
+
+def make_attn_mask(input_mask, mask_ar):
+    """Adapted from big_vision.
+
+    Tokens can attend to valid inputs tokens which have a cumulative mask_ar
+    smaller or equal to theirs. This way `mask_ar` bool[?B, N] can be used to
+    setup several types of attention, for example:
+
+      [[1 1 1 1 1 1]]: pure causal attention.
+
+      [[0 0 0 1 1 1]]: prefix-lm attention. The first 3 tokens can attend between
+          themselves and the last 3 tokens have a causal attention. The first
+          entry could also be a 1 without changing behaviour.
+
+      [[1 0 1 0 1 0 0 1 0 0]]: causal attention between 4 blocks. Tokens of a
+          block can attend all previous blocks and all tokens on the same block.
+
+    Args:
+      input_mask: bool[B, N] true if its part of the input, false if padding.
+      mask_ar: bool[?B, N] mask that's true where previous tokens cannot depend on
+        it and false where it shares the same attention mask as the previous token.
+    """
+    mask_ar = jnp.broadcast_to(mask_ar, input_mask.shape)
+    cumsum = jnp.cumsum(mask_ar, axis=1)
+    attn_mask = cumsum[:, None, :] <= cumsum[:, :, None]
+    valid_mask = input_mask[:, None, :] * input_mask[:, :, None]
+    return jnp.logical_and(attn_mask, valid_mask)
+
+
+@at.typecheck
+def posemb_sincos(
+    pos: at.Real[at.Array, " b"], embedding_dim: int, min_period: float, max_period: float
+) -> at.Float[at.Array, "b {embedding_dim}"]:
+    """Computes sine-cosine positional embedding vectors for scalar positions."""
+    if embedding_dim % 2 != 0:
+        raise ValueError(f"embedding_dim ({embedding_dim}) must be divisible by 2")
+
+    fraction = jnp.linspace(0.0, 1.0, embedding_dim // 2)
+    period = min_period * (max_period / min_period) ** fraction
+    sinusoid_input = jnp.einsum(
+        "i,j->ij",
+        pos,
+        1.0 / period * 2 * jnp.pi,
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    return jnp.concatenate([jnp.sin(sinusoid_input), jnp.cos(sinusoid_input)], axis=-1)
+
+
+class Pi05Ricl(_model.BaseModel):
+    """Pi0.5 model with RICL multi-observation composition and flow-matching action generation.
+
+    Architecture:
+    - Dual-expert Gemma backbone (PaliGemma 2B + action expert 300M) with adaRMSNorm
+    - RICL composition: block-diagonal attention pattern over multiple retrieved observations
+    - Flow-matching: Euler integration for action generation (prefix-LM, not autoregressive)
+    """
+
+    def __init__(self, config: pi0_config_ricl.Pi05RiclConfig, rngs: nnx.Rngs):
+        super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
+        paligemma_config = _gemma.get_config(config.paligemma_variant)
+        action_expert_config = _gemma.get_config(config.action_expert_variant)
+
+        # Dual-expert Gemma module with adaRMSNorm on the action expert
+        llm = nnx_bridge.ToNNX(
+            _gemma.Module(
+                configs=[paligemma_config, action_expert_config],
+                embed_dtype=config.dtype,
+                adarms=True,
+            )
+        )
+        llm.lazy_init(rngs=rngs, method="init", use_adarms=[False, True])
+
+        img = nnx_bridge.ToNNX(
+            _siglip.Module(
+                num_classes=paligemma_config.width,
+                variant="So400m/14",
+                pool_type="none",
+                scan=True,
+                dtype_mm=config.dtype,
+            )
+        )
+        img.lazy_init(next(iter(config.fake_obs().images.values())), train=False, rngs=rngs)
+        self.PaliGemma = nnx.Dict(llm=llm, img=img)
+
+        # Pi0.5-style (discrete_state_input=True): no explicit state token, use time MLP for adaRMS conditioning.
+        # Pi0-style fallback (discrete_state_input=False): keep explicit state token path.
+        self.discrete_state_input = config.discrete_state_input
+        self.action_in_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
+        if self.discrete_state_input:
+            self.time_mlp_in = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
+            self.time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
+        else:
+            self.state_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
+            self.action_time_mlp_in = nnx.Linear(2 * action_expert_config.width, action_expert_config.width, rngs=rngs)
+            self.action_time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
+        self.action_out_proj = nnx.Linear(action_expert_config.width, config.action_dim, rngs=rngs)
+
+        self.num_retrieved_observations = config.num_retrieved_observations
+
+    @at.typecheck
+    def embed_prefix(
+        self, obs: _model.ObservationPrefixPostfix
+    ) -> tuple[at.Float[at.Array, "b s emb"], at.Bool[at.Array, "b s"], at.Bool[at.Array, " s"]]:
+        """Embed image + language tokens for the prefix (PaliGemma expert).
+
+        For pi0.5 RICL, the tokenized_prompt_prefix contains the text prompt with
+        discrete state (produced by PaligemmaTokenizer with state arg).
+        """
+        input_mask = []
+        ar_mask = []
+        tokens = []
+        # embed images
+        for name in obs.images:
+            image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
+            tokens.append(image_tokens)
+            input_mask.append(
+                einops.repeat(
+                    obs.image_masks[name],
+                    "b -> b s",
+                    s=image_tokens.shape[1],
+                )
+            )
+            # image tokens attend to each other
+            ar_mask += [False] * image_tokens.shape[1]
+
+        # add language tokens — use tokenized_prompt_prefix as the prompt
+        if obs.tokenized_prompt_prefix is not None:
+            tokenized_inputs = self.PaliGemma.llm(obs.tokenized_prompt_prefix, method="embed")
+            tokens.append(tokenized_inputs)
+            # use tokenized_prompt_mask for the length info
+            if obs.tokenized_prompt_mask is not None:
+                # tokenized_prompt_mask covers the full prefix, but we only need
+                # the portion corresponding to the prefix tokens
+                prompt_mask = obs.tokenized_prompt_mask[:, :obs.tokenized_prompt_prefix.shape[1]]
+            else:
+                prompt_mask = jnp.ones(
+                    (obs.tokenized_prompt_prefix.shape[0], obs.tokenized_prompt_prefix.shape[1]), dtype=jnp.bool_
+                )
+            input_mask.append(prompt_mask)
+            # full attention between image and language inputs
+            ar_mask += [False] * tokenized_inputs.shape[1]
+
+        tokens = jnp.concatenate(tokens, axis=1)
+        input_mask = jnp.concatenate(input_mask, axis=1)
+        ar_mask = jnp.array(ar_mask)
+        return tokens, input_mask, ar_mask
+
+    @at.typecheck
+    def embed_suffix(
+        self, obs: _model.ObservationPrefixPostfix, noisy_actions: _model.Actions, timestep: at.Float[at.Array, " b"]
+    ) -> tuple[
+        at.Float[at.Array, "b s emb"],
+        at.Bool[at.Array, "b s"],
+        at.Bool[at.Array, " s"],
+        at.Float[at.Array, "b emb"],
+    ]:
+        """Embed state + noisy action tokens for the suffix (action expert).
+
+        Returns the suffix tokens, mask, ar_mask, and the adaRMSNorm conditioning vector.
+        """
+        input_mask = []
+        ar_mask = []
+        tokens = []
+
+        action_tokens = self.action_in_proj(noisy_actions)
+        # embed timestep using sine-cosine positional encoding
+        time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
+
+        if self.discrete_state_input:
+            time_emb = self.time_mlp_in(time_emb)
+            time_emb = nnx.swish(time_emb)
+            time_emb = self.time_mlp_out(time_emb)
+            time_emb = nnx.swish(time_emb)
+            action_expert_tokens = action_tokens
+            adarms_cond = time_emb
+        else:
+            # add a single state token
+            state_token = self.state_proj(obs.state)[:, None, :]
+            tokens.append(state_token)
+            input_mask.append(jnp.ones((obs.state.shape[0], 1), dtype=jnp.bool_))
+            # image/language inputs do not attend to state or actions
+            ar_mask += [True]
+
+            # mix timestep + action information using an MLP
+            time_tokens = einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
+            action_time_tokens = jnp.concatenate([action_tokens, time_tokens], axis=-1)
+            action_time_tokens = self.action_time_mlp_in(action_time_tokens)
+            action_time_tokens = nnx.swish(action_time_tokens)
+            action_time_tokens = self.action_time_mlp_out(action_time_tokens)
+            action_expert_tokens = action_time_tokens
+            adarms_cond = time_emb
+
+        tokens.append(action_expert_tokens)
+        input_mask.append(jnp.ones(action_expert_tokens.shape[:2], dtype=jnp.bool_))
+        # image/language/state inputs do not attend to action tokens
+        ar_mask += [True] + ([False] * (self.action_horizon - 1))
+
+        tokens = jnp.concatenate(tokens, axis=1)
+        input_mask = jnp.concatenate(input_mask, axis=1)
+        ar_mask = jnp.array(ar_mask)
+
+        return tokens, input_mask, ar_mask, adarms_cond
+
+    def combine_attn_masks(self, list_of_attn_masks, batch_size, seq_len, num_observations):
+        """Combine attention masks as block diagonal with lower triangular fill.
+
+        This is the RICL attention pattern: each observation block attends to itself,
+        plus lower-triangular cross-attention allows later blocks to attend to earlier ones.
+        """
+        assert seq_len % num_observations == 0
+        block_len = seq_len // num_observations
+        attn_mask = jnp.zeros((batch_size, seq_len, seq_len), dtype=bool)
+        for i in range(num_observations):
+            attn_mask = attn_mask.at[
+                :, i * block_len : (i + 1) * block_len, i * block_len : (i + 1) * block_len
+            ].set(list_of_attn_masks[i])
+        # logical or with lower triangular mask
+        attn_mask = jnp.logical_or(attn_mask, jnp.tril(jnp.ones((batch_size, seq_len, seq_len), dtype=bool)))
+        return attn_mask
+
+    def combine_attn_masks_inference_time(
+        self, list_of_attn_masks, batch_size, seq_len, num_observations, retrieval_block_len, query_block_len
+    ):
+        """Combine attention masks at inference time where query block may differ in length."""
+        assert seq_len == (num_observations - 1) * retrieval_block_len + query_block_len
+        attn_mask = jnp.zeros((batch_size, seq_len, seq_len), dtype=bool)
+        for i in range(num_observations - 1):
+            attn_mask = attn_mask.at[
+                :,
+                i * retrieval_block_len : (i + 1) * retrieval_block_len,
+                i * retrieval_block_len : (i + 1) * retrieval_block_len,
+            ].set(list_of_attn_masks[i])
+        query_start = (num_observations - 1) * retrieval_block_len
+        query_end = query_start + query_block_len
+        attn_mask = attn_mask.at[:, query_start:query_end, query_start:query_end].set(
+            list_of_attn_masks[num_observations - 1]
+        )
+        attn_mask = jnp.logical_or(attn_mask, jnp.tril(jnp.ones((batch_size, seq_len, seq_len), dtype=bool)))
+        return attn_mask
+
+    @override
+    def compute_loss(
+        self,
+        rng: at.KeyArrayLike,
+        ricl_observation: _model.RiclObservation,
+        actions: _model.Actions,
+        *,
+        train: bool = False,
+    ) -> at.Float[at.Array, "*b ah"]:
+        """Flow-matching loss over RICL observations.
+
+        For each RICL observation (retrieved + query), embeds prefix+suffix tokens and
+        combines with block-diagonal attention. Then does one forward pass and computes
+        MSE flow-matching loss on the query observation's action suffix.
+        """
+        preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
+        num_observations = self.num_retrieved_observations + 1
+
+        # Sample noise and time for flow matching
+        batch_shape = actions.shape[:-2]
+        noise = jax.random.normal(noise_rng, actions.shape)
+        time = jax.random.beta(time_rng, 1.5, 1, batch_shape) * 0.999 + 0.001
+        time_expanded = time[..., None, None]
+        x_t = time_expanded * noise + (1 - time_expanded) * actions
+        u_t = noise - actions
+
+        # Embed all RICL observations
+        list_of_prefix_tokens = []
+        list_of_suffix_tokens = []
+        list_of_attn_masks = []
+        adarms_cond = None  # will be set from the query observation
+
+        for i in range(num_observations):
+            prefix_name = f"retrieved_{i}_" if i < self.num_retrieved_observations else "query_"
+            this_obs = _model.extract_observation_from_ricl_observation(ricl_observation, prefix_name)
+            this_obs = _model.preprocess_observation_prefix_postfix(
+                preprocess_rng, this_obs, train=train, image_keys=list(this_obs.images.keys())
+            )
+
+            # Embed prefix (images + prompt) and suffix (state + actions)
+            prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(this_obs)
+            suffix_tokens, suffix_mask, suffix_ar_mask, this_adarms_cond = self.embed_suffix(this_obs, x_t, time)
+
+            # Build the per-observation attention mask from prefix+suffix masks.
+            combined_mask = jnp.concatenate([prefix_mask, suffix_mask], axis=1)
+            combined_ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask], axis=0)
+            combined_attn_mask = make_attn_mask(combined_mask, combined_ar_mask)
+
+            list_of_prefix_tokens.append(prefix_tokens)
+            list_of_suffix_tokens.append(suffix_tokens)
+            list_of_attn_masks.append(combined_attn_mask)
+
+            # Use the adarms_cond from the last (query) observation
+            if i == num_observations - 1:
+                adarms_cond = this_adarms_cond
+
+        # Concatenate all observations along sequence dimension
+        all_prefix_tokens = jnp.concatenate(list_of_prefix_tokens, axis=1)
+        all_suffix_tokens = jnp.concatenate(list_of_suffix_tokens, axis=1)
+        batch_size, total_prefix_len = all_prefix_tokens.shape[:2]
+        total_suffix_len = all_suffix_tokens.shape[1]
+        total_seq_len = total_prefix_len + total_suffix_len
+
+        # Build block-diagonal attention mask
+        # Each observation has (prefix_len + suffix_len) tokens
+        block_len = total_seq_len // num_observations
+        attn_mask = self.combine_attn_masks(list_of_attn_masks, batch_size, total_seq_len, num_observations)
+
+        # Compute positions
+        input_mask = jnp.ones((batch_size, total_seq_len), dtype=jnp.bool_)
+        positions = jnp.cumsum(input_mask, axis=1) - 1
+
+        # Forward pass through dual-expert LLM
+        (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+            [all_prefix_tokens, all_suffix_tokens],
+            mask=attn_mask,
+            positions=positions,
+            adarms_cond=[None, adarms_cond],
+        )
+
+        # Extract the query observation's action tokens from the suffix output
+        # The query observation is the last one, so its action tokens are the last action_horizon tokens
+        v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+
+        return jnp.mean(jnp.square(v_t - u_t), axis=-1)
+
+    @override
+    def sample_actions(
+        self,
+        rng: at.KeyArrayLike,
+        ricl_observation: _model.RiclObservation,
+        *,
+        num_steps: int | at.Int[at.Array, ""] = 10,
+    ) -> _model.Actions:
+        """Sample actions using Euler integration over all RICL observations.
+
+        First fills KV cache with all observations' prefix tokens (block-diagonal),
+        then Euler-integrates the suffix (action) tokens.
+        """
+        num_observations = self.num_retrieved_observations + 1
+        batch_size = None
+
+        # Step 1: Embed all observations' prefix tokens
+        list_of_prefix_tokens = []
+        list_of_prefix_masks = []
+        list_of_prefix_ar_masks = []
+        list_of_query_obs = None
+
+        for i in range(num_observations):
+            prefix_name = f"retrieved_{i}_" if i < self.num_retrieved_observations else "query_"
+            this_obs = _model.extract_observation_from_ricl_observation(ricl_observation, prefix_name)
+            this_obs = _model.preprocess_observation_prefix_postfix(
+                None, this_obs, train=False, image_keys=list(this_obs.images.keys())
+            )
+
+            prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(this_obs)
+            list_of_prefix_tokens.append(prefix_tokens)
+            list_of_prefix_masks.append(prefix_mask)
+            list_of_prefix_ar_masks.append(prefix_ar_mask)
+
+            if i == num_observations - 1:
+                list_of_query_obs = this_obs
+                batch_size = prefix_tokens.shape[0]
+
+        # Concatenate all prefix tokens
+        all_prefix_tokens = jnp.concatenate(list_of_prefix_tokens, axis=1)
+        all_prefix_mask = jnp.concatenate(list_of_prefix_masks, axis=1)
+
+        # Build block-diagonal prefix attention mask
+        prefix_attn_masks = []
+        for i in range(num_observations):
+            this_attn_mask = make_attn_mask(list_of_prefix_masks[i], list_of_prefix_ar_masks[i])
+            prefix_attn_masks.append(this_attn_mask)
+
+        total_prefix_len = all_prefix_tokens.shape[1]
+        prefix_block_len = total_prefix_len // num_observations
+        prefix_attn_mask = self.combine_attn_masks(
+            prefix_attn_masks, batch_size, total_prefix_len, num_observations
+        )
+        prefix_positions = jnp.cumsum(all_prefix_mask, axis=1) - 1
+
+        # Fill KV cache with prefix
+        _, kv_cache = self.PaliGemma.llm(
+            [all_prefix_tokens, None],
+            mask=prefix_attn_mask,
+            positions=prefix_positions,
+        )
+
+        # Step 2: Euler integration for action generation
+        dt = -1.0 / num_steps
+        noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+
+        def step(carry):
+            x_t, time = carry
+            # Embed suffix for the query observation only
+            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
+                list_of_query_obs, x_t, jnp.broadcast_to(time, batch_size)
+            )
+            # Build attention mask: suffix attends to all prefix + itself
+            suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+            prefix_cross_mask = einops.repeat(all_prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+            full_attn_mask = jnp.concatenate([prefix_cross_mask, suffix_attn_mask], axis=-1)
+
+            # Positions for suffix tokens continue from prefix
+            suffix_positions = jnp.sum(all_prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+
+            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+                [None, suffix_tokens],
+                mask=full_attn_mask,
+                positions=suffix_positions,
+                adarms_cond=[None, adarms_cond],
+                kv_cache=kv_cache,
+            )
+            assert prefix_out is None
+            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+
+            return x_t + dt * v_t, time + dt
+
+        def cond(carry):
+            x_t, time = carry
+            return time >= -dt / 2
+
+        x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
+        return x_0

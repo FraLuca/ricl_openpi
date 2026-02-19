@@ -124,7 +124,7 @@ def create_trained_ricl_policy(
         ],
         metadata=train_config.policy_metadata,
         demos_dir=demos_dir,
-        use_action_interpolation=train_config.model.use_action_interpolation,
-        lamda=train_config.model.lamda,
+        use_action_interpolation=getattr(train_config.model, "use_action_interpolation", False),
+        lamda=getattr(train_config.model, "lamda", 0.0),
         action_horizon=train_config.model.action_horizon,
     )

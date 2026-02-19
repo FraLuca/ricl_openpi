@@ -46,12 +46,24 @@ class CheckpointWeightLoader(WeightLoader):
     """
 
     params_path: str
+    allow_partial: bool = False
 
     def load(self, params: at.Params) -> at.Params:
+        if self.params_path.endswith(".safetensors"):
+            raise ValueError(
+                "CheckpointWeightLoader expects an Orbax/OpenPI checkpoint directory (e.g. .../params), "
+                f"but got a safetensors file: {self.params_path}"
+            )
         # We are loading np.ndarray and relying on the training code to properly convert and shard the params.
         loaded_params = _model.restore_params(download.maybe_download(self.params_path), restore_type=np.ndarray)
-        # Add all missing LoRA weights.
-        return _merge_params(loaded_params, params, missing_regex=".*lora.*")
+        # In strict mode, we only fill missing LoRA params. In partial mode, we fill all missing
+        # params from the reference tree and skip any shape-mismatched loaded params.
+        return _merge_params(
+            loaded_params,
+            params,
+            missing_regex=".*" if self.allow_partial else ".*lora.*",
+            allow_shape_mismatch=self.allow_partial,
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -73,7 +85,13 @@ class PaliGemmaWeightLoader(WeightLoader):
         return _merge_params(loaded_params, params, missing_regex=".*")
 
 
-def _merge_params(loaded_params: at.Params, params: at.Params, *, missing_regex: str) -> at.Params:
+def _merge_params(
+    loaded_params: at.Params,
+    params: at.Params,
+    *,
+    missing_regex: str,
+    allow_shape_mismatch: bool = False,
+) -> at.Params:
     """Merges the loaded parameters with the reference parameters.
 
     Args:
@@ -89,9 +107,28 @@ def _merge_params(loaded_params: at.Params, params: at.Params, *, missing_regex:
 
     # First, take all weights that are a subset of the reference weights.
     result = {}
+    shape_mismatches: list[tuple[str, tuple[int, ...], tuple[int, ...]]] = []
     for k, v in flat_loaded.items():
         if k in flat_ref:
+            if hasattr(v, "shape") and hasattr(flat_ref[k], "shape") and tuple(v.shape) != tuple(flat_ref[k].shape):
+                shape_mismatches.append((k, tuple(v.shape), tuple(flat_ref[k].shape)))
+                if allow_shape_mismatch:
+                    continue
+                continue
             result[k] = v.astype(flat_ref[k].dtype)
+
+    if shape_mismatches and not allow_shape_mismatch:
+        preview = ", ".join([f"{k}: loaded={src} expected={dst}" for k, src, dst in shape_mismatches[:5]])
+        raise ValueError(
+            "Shape mismatch while loading checkpoint params. "
+            f"Set allow_partial=True to skip mismatched keys. First mismatches: {preview}"
+        )
+    if shape_mismatches and allow_shape_mismatch:
+        logger.warning(
+            "Skipping %d shape-mismatched checkpoint keys (allow_partial=True). First mismatches: %s",
+            len(shape_mismatches),
+            ", ".join([f"{k}: loaded={src} expected={dst}" for k, src, dst in shape_mismatches[:5]]),
+        )
 
     # Then, merge any missing weights as defined by the missing regex.
     pattern = re.compile(missing_regex)

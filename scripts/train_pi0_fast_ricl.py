@@ -304,3 +304,6 @@ def main(config: _config.TrainConfig):
 
 if __name__ == "__main__":
     main(_config.cli())
+
+
+# CUDA_VISIBLE_DEVICES=1 XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.7 python scripts/train_pi0_fast_ricl.py pi0_fast_droid_ricl_low_mem   --exp-name=debug_lowmem   --overwrite   --fsdp-devices=1 --batch-size=4

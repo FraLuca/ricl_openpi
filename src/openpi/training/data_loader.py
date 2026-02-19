@@ -203,9 +203,27 @@ class RiclDroidDataset(Dataset):
         all_retrieved_indices = np.concatenate(all_retrieved_indices, axis=0)
         all_query_indices = np.concatenate(all_query_indices, axis=0)
         all_distances = np.concatenate(all_distances, axis=0)
+
+        # Filter out stale rows that reference collected-demo episode IDs missing from the current mapping.
+        known_collected_ids = set(int(ep_idx) for ep_idx in collected_demos_infos["ep_idxs_to_fol"].keys())
+        query_ok = np.array([(ep_idx < 100000) or (int(ep_idx) in known_collected_ids) for ep_idx in all_query_indices[:, 0]])
+        retrieved_ok = np.all(
+            np.array(
+                [[(ep_idx < 100000) or (int(ep_idx) in known_collected_ids) for ep_idx in row] for row in all_retrieved_indices[:, :, 0]]
+            ),
+            axis=1,
+        )
+        valid_rows = query_ok & retrieved_ok
+        dropped_rows = int(np.sum(~valid_rows))
+        if dropped_rows > 0:
+            print(f"dropping {dropped_rows} stale retrieval rows with unknown collected demo episode ids")
+            all_retrieved_indices = all_retrieved_indices[valid_rows]
+            all_query_indices = all_query_indices[valid_rows]
+            all_distances = all_distances[valid_rows]
+
         len_dataset = all_retrieved_indices.shape[0]
         print(f"len_dataset: {len_dataset}")
-        assert len_dataset == count_droid + count_collected_demos
+        assert len_dataset == (count_droid + count_collected_demos - dropped_rows)
         assert all_retrieved_indices.shape == (len_dataset, num_retrieved_observations, 2) and all_retrieved_indices.dtype == np.int32
         assert all_query_indices.shape == (len_dataset, 2) and all_query_indices.dtype == np.int32
         assert all_distances.shape == (len_dataset, num_retrieved_observations + 1) and all_distances.dtype == np.float64
@@ -237,6 +255,33 @@ class RiclDroidDataset(Dataset):
         if all(all_ep_prompts[ep_idx] == all_ep_prompts[list(all_ep_prompts.keys())[0]] for ep_idx in all_ep_prompts):
             print(f"all {len(all_ep_prompts)} episode prompts are the same: {all_ep_prompts[list(all_ep_prompts.keys())[0]]}")
 
+        # Filter out stale rows whose step indices exceed current episode lengths.
+        episode_lengths = {}
+        for ep_idx, ep_path in all_ep_data_paths.items():
+            with np.load(ep_path) as ep_data:
+                if ep_idx < 100000:
+                    episode_lengths[ep_idx] = ep_data["observation__joint_position"].shape[0]
+                else:
+                    episode_lengths[ep_idx] = ep_data["top_image"].shape[0]
+
+        valid_step_rows = []
+        for idx, (query_ep_idx, query_step_idx) in enumerate(all_query_indices):
+            if int(query_step_idx) >= episode_lengths[int(query_ep_idx)]:
+                valid_step_rows.append(False)
+                continue
+            retrieved_pairs = all_retrieved_indices[idx]
+            row_ok = all(int(step_idx) < episode_lengths[int(ep_idx)] for ep_idx, step_idx in retrieved_pairs)
+            valid_step_rows.append(row_ok)
+
+        valid_step_rows = np.array(valid_step_rows, dtype=bool)
+        dropped_step_rows = int(np.sum(~valid_step_rows))
+        if dropped_step_rows > 0:
+            print(f"dropping {dropped_step_rows} stale retrieval rows with out-of-bounds step indices")
+            all_retrieved_indices = all_retrieved_indices[valid_step_rows]
+            all_query_indices = all_query_indices[valid_step_rows]
+            all_distances = all_distances[valid_step_rows]
+            len_dataset = all_retrieved_indices.shape[0]
+
         # save
         self.len_dataset = len_dataset
         self.all_ep_data_paths = all_ep_data_paths
@@ -244,8 +289,9 @@ class RiclDroidDataset(Dataset):
         self.all_retrieved_indices = all_retrieved_indices
         self.all_query_indices = all_query_indices
         self.all_distances = all_distances
-        self.use_action_interpolation = model_config.use_action_interpolation
-        self.lamda = model_config.lamda
+        # Backward-compatible: Pi0.5 RICL config may not define interpolation fields.
+        self.use_action_interpolation = getattr(model_config, "use_action_interpolation", False)
+        self.lamda = getattr(model_config, "lamda", 0.0)
         self.action_horizon = model_config.action_horizon
 
     def __getitem__(self, index: SupportsIndex) -> dict:

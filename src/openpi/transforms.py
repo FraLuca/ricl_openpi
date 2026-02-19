@@ -304,6 +304,63 @@ class TokenizePrompt(DataTransformFn):
 
 
 @dataclasses.dataclass(frozen=True)
+class TokenizePromptWithState(DataTransformFn):
+    """Tokenizes prompt with discrete state input (for Pi0.5)."""
+    tokenizer: _tokenizer.PaligemmaTokenizer
+
+    def __call__(self, data: DataDict) -> DataDict:
+        if (prompt := data.pop("prompt", None)) is None:
+            raise ValueError("Prompt is required")
+
+        if not isinstance(prompt, str):
+            prompt = prompt.item()
+
+        state = data.get("state")
+        tokens, token_masks = self.tokenizer.tokenize(prompt, state=state)
+        return {**data, "tokenized_prompt": tokens, "tokenized_prompt_mask": token_masks}
+
+
+@dataclasses.dataclass(frozen=True)
+class TokenizePromptWithStateRicl(DataTransformFn):
+    """Tokenizes prompts with discrete state input for all RICL observation slots (Pi0.5 RICL).
+
+    Stores tokens in tokenized_prompt_prefix (matching ObservationPrefixPostfix structure).
+    Sets tokenized_prompt_postfix to None, token_ar_mask and token_loss_mask to None.
+    """
+    tokenizer: _tokenizer.PaligemmaTokenizer
+    num_retrieved_observations: int
+
+    def __call__(self, data: DataDict) -> DataDict:
+        new_data = {}
+        for i in range(self.num_retrieved_observations):
+            prefix = f"retrieved_{i}_"
+            state = data.get(f"{prefix}state")
+            prompt = data.pop(f"{prefix}prompt")
+            if not isinstance(prompt, str):
+                prompt = prompt.item()
+            tokens, token_masks = self.tokenizer.tokenize(prompt, state=state)
+            new_data[f"{prefix}tokenized_prompt_prefix"] = tokens
+            new_data[f"{prefix}tokenized_prompt_postfix"] = None
+            new_data[f"{prefix}tokenized_prompt_mask"] = token_masks
+            new_data[f"{prefix}token_ar_mask"] = None
+            new_data[f"{prefix}token_loss_mask"] = None
+
+        prefix = "query_"
+        state = data.get(f"{prefix}state")
+        prompt = data.pop(f"{prefix}prompt")
+        if not isinstance(prompt, str):
+            prompt = prompt.item()
+        tokens, token_masks = self.tokenizer.tokenize(prompt, state=state)
+        new_data[f"{prefix}tokenized_prompt_prefix"] = tokens
+        new_data[f"{prefix}tokenized_prompt_postfix"] = None
+        new_data[f"{prefix}tokenized_prompt_mask"] = token_masks
+        new_data[f"{prefix}token_ar_mask"] = None
+        new_data[f"{prefix}token_loss_mask"] = None
+
+        return {**data, **new_data}
+
+
+@dataclasses.dataclass(frozen=True)
 class TokenizeFASTInputs(DataTransformFn):
     tokenizer: _tokenizer.FASTTokenizer
 

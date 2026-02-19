@@ -17,6 +17,7 @@ import openpi.models.model as _model
 import openpi.models.pi0 as pi0
 import openpi.models.pi0_fast as pi0_fast
 import openpi.models.pi0_fast_ricl as pi0_fast_ricl
+import openpi.models.pi0_config_ricl as pi0_config_ricl
 import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
@@ -131,6 +132,16 @@ class ModelTransformFactory(GroupFactory):
                             action_horizon=model_config.action_horizon,
                             action_dim=model_config.action_dim,
                         )
+                    ],
+                )
+            case _model.ModelType.PI05:
+                return _transforms.Group(
+                    inputs=[
+                        _transforms.InjectDefaultPrompt(self.default_prompt),
+                        _transforms.ResizeImages(224, 224),
+                        _transforms.TokenizePromptWithState(
+                            _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
+                        ),
                     ],
                 )
 
@@ -400,6 +411,42 @@ class RiclDroidDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class RiclDroidDataConfigPi05(DataConfigFactory):
+    """Data config for Pi0.5 RICL on DROID.
+
+    Uses PaliGemma tokenizer with discrete state input instead of FAST tokenizer.
+    """
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: pi0_config_ricl.Pi05RiclConfig) -> DataConfig:
+        repack_transform = _transforms.Group(
+            inputs=[_transforms.IdentityTransform()],
+        )
+
+        data_transforms = _transforms.Group(
+            inputs=[droid_policy.RiclDroidInputs(action_dim=model_config.action_dim, num_retrieved_observations=model_config.num_retrieved_observations)],
+            outputs=[droid_policy.RiclDroidOutputs()],
+        )
+
+        model_transforms = _transforms.Group(
+            inputs=[
+                _transforms.ResizeImagesRicl(224, 224, model_config.num_retrieved_observations),
+                _transforms.TokenizePromptWithStateRicl(
+                    _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
+                    num_retrieved_observations=model_config.num_retrieved_observations,
+                ),
+            ],
+        )
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class TrainConfig:
     # Name of the config. Must be unique. Will be used to reference this config.
     name: tyro.conf.Suppress[str]
@@ -588,6 +635,107 @@ _CONFIGS = [
         keep_period=100,
         lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=50, peak_lr=2.5e-5, decay_steps=1_000, decay_lr=2.5e-6),
     ),
+    TrainConfig(
+        name="pi0_fast_droid_ricl_low_mem",
+        model=pi0_fast_ricl.Pi0FASTRiclConfig(
+            action_dim=8,
+            action_horizon=15,
+            max_token_len=250,
+            num_retrieved_observations=4,
+            use_action_interpolation=True,
+            lamda=10.0,
+            paligemma_variant="gemma_2b_lora",
+        ),
+        data=RiclDroidDataConfig(
+            repo_id=None,
+            assets=AssetsConfig(asset_id="droid"),
+            base_config=DataConfig(
+                prompt_from_task=False,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("s3://openpi-assets/checkpoints/pi0_fast_droid/params"),
+        num_train_steps=10_000,
+        batch_size=1,
+        freeze_filter=pi0_fast_ricl.Pi0FASTRiclConfig(
+            action_dim=8,
+            action_horizon=15,
+            max_token_len=250,
+            num_retrieved_observations=4,
+            use_action_interpolation=True,
+            lamda=10.0,
+            paligemma_variant="gemma_2b_lora",
+        ).get_freeze_filter_with_frozen_img_encoder(),
+        ema_decay=None,
+        log_interval=1,
+        save_interval=300,
+        keep_period=300,
+        lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=300, peak_lr=2.5e-5, decay_steps=3000, decay_lr=2.5e-6),
+    ),
+    #
+    # Creating RICL-Pi0.5-DROID configs.
+    #
+    TrainConfig(
+        name="pi0_5_droid_ricl",
+        model=pi0_config_ricl.Pi05RiclConfig(
+            action_dim=8,
+            action_horizon=10,
+            max_token_len=200,
+            num_retrieved_observations=4,
+        ),
+        data=RiclDroidDataConfigPi05(
+            repo_id=None,
+            assets=AssetsConfig(asset_id="droid"),
+            base_config=DataConfig(
+                prompt_from_task=False,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("s3://openpi-assets/checkpoints/pi0_base/params"),  # /media/pinas/Chris/models/libero_baselines/test-spatial/model.safetensors
+        num_train_steps=10_000,
+        batch_size=16,
+        freeze_filter=pi0_config_ricl.Pi05RiclConfig(
+            action_dim=8,
+            action_horizon=10,
+            max_token_len=200,
+            num_retrieved_observations=4,
+        ).get_freeze_filter_with_frozen_img_encoder(),
+        ema_decay=None,
+        log_interval=1,
+        save_interval=300,
+        keep_period=300,
+        lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=300, peak_lr=2.5e-5, decay_steps=3000, decay_lr=2.5e-6),  
+    ),
+    TrainConfig(
+        name="pi0_5_droid_ricl_low_mem",
+        model=pi0_config_ricl.Pi05RiclConfig(
+            action_dim=8,
+            action_horizon=10,
+            max_token_len=200,
+            num_retrieved_observations=4,
+            paligemma_variant="gemma_2b_lora",
+        ),
+        data=RiclDroidDataConfigPi05(
+            repo_id=None,
+            assets=AssetsConfig(asset_id="droid"),
+            base_config=DataConfig(
+                prompt_from_task=False,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("s3://openpi-assets/checkpoints/pi0_base/params"),
+        num_train_steps=10_000,
+        batch_size=1,
+        freeze_filter=pi0_config_ricl.Pi05RiclConfig(
+            action_dim=8,
+            action_horizon=10,
+            max_token_len=200,
+            num_retrieved_observations=4,
+            paligemma_variant="gemma_2b_lora",
+        ).get_freeze_filter_with_frozen_img_encoder(),
+        ema_decay=None,
+        log_interval=1,
+        save_interval=300,
+        keep_period=300,
+        lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=300, peak_lr=2.5e-5, decay_steps=3000, decay_lr=2.5e-6),
+    ),
     #
     # Fine-tuning Libero configs.
     #
@@ -618,7 +766,7 @@ _CONFIGS = [
         ),
         # Here you define which pre-trained checkpoint you want to load to initialize the model.
         # This should match the model config you chose above -- i.e. in this case we use the pi0 base model.
-        weight_loader=weight_loaders.CheckpointWeightLoader("s3://openpi-assets/checkpoints/pi0_base/params"),
+        weight_loader=weight_loaders.CheckpointWeightLoader("s3://openpi-assets/checkpoints/pi0_base/params"),  
         # Below you can define other hyperparameters like the learning rate, number of training steps, etc.
         # Check the base TrainConfig class for a full list of available hyperparameters.
         num_train_steps=30_000,
